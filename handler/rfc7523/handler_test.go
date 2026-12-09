@@ -25,6 +25,7 @@ import (
 
 	"github.com/ory/fosite"
 	"github.com/ory/fosite/internal"
+	fositejwt "github.com/ory/fosite/token/jwt"
 )
 
 // Define the suite, and absorb the built-in basic suite
@@ -245,6 +246,31 @@ func (s *AuthorizeJWTGrantRequestHandlerTestSuite) TestNoMatchingPublicKeysToChe
 		),
 		fosite.ErrorToRFC6749Error(err).HintField,
 	)
+}
+
+func (s *AuthorizeJWTGrantRequestHandlerTestSuite) TestRejectsUnsignedAssertion() {
+	// arrange
+	ctx := context.Background()
+	s.accessRequest.GrantTypes = []string{grantTypeJWTBearer}
+	const keyID = "test-key"
+	cl := s.createStandardClaim()
+	token := fositejwt.NewWithClaims(fositejwt.SigningMethodNone, fositejwt.MapClaims{
+		"iss": cl.Issuer,
+		"sub": cl.Subject,
+	})
+	token.Header["kid"] = keyID
+	assertion, err := token.SignedString(fositejwt.UnsafeAllowNoneSignatureType)
+	s.Require().NoError(err)
+	s.accessRequest.Form.Add("assertion", assertion)
+
+	jwk := s.createRandomTestJWK()
+	s.mockStore.EXPECT().GetPublicKey(ctx, cl.Issuer, cl.Subject, keyID).Return(&jwk, nil).MaxTimes(1)
+
+	// act
+	err = s.handler.HandleTokenEndpointRequest(ctx, s.accessRequest)
+
+	// assert
+	s.Require().ErrorIs(err, fosite.ErrInvalidGrant)
 }
 
 func (s *AuthorizeJWTGrantRequestHandlerTestSuite) TestWrongPublicKeyToCheckAssertionSignature() {
