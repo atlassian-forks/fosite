@@ -17,25 +17,28 @@ import (
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
+	"github.com/stretchr/testify/require"
 )
 
 func TestJOSE4RejectsUnsafeEmbeddedKeysBeforeKeyfunc(t *testing.T) {
 	large := make([]byte, 2049)
 	large[0] = 128
 	huge := base64.RawURLEncoding.EncodeToString(large)
-	for _, header := range []string{
-		`{"alg":"RS256","jwk":{"kty":"RSA","n":"AQ","e":"AQAB","d":"AQ","p":"` + huge + `","q":"Aw"}}`,
-		`{"alg":"RS256","jwk":{"kty":"RSA","n":"` + huge + `","e":"AQAB"}}`,
+	for _, tc := range []struct {
+		header   string
+		wantText string
+	}{
+		{`{"alg":"RS256","jwk":{"kty":"RSA","n":"AQ","e":"AQAB","d":"AQ","p":"` + huge + `","q":"Aw"}}`, "private parameters"},
+		{`{"alg":"RS256","jwk":{"kty":"RSA","n":"` + huge + `","e":"AQAB"}}`, "RSA modulus size"},
 	} {
-		raw := base64.RawURLEncoding.EncodeToString([]byte(header)) + ".e30.eA"
+		raw := base64.RawURLEncoding.EncodeToString([]byte(tc.header)) + ".e30.eA"
 		called := false
 		_, err := ParseWithClaims(raw, MapClaims{}, func(*Token) (interface{}, error) { called = true; return nil, nil })
-		if err == nil || called {
-			t.Fatalf("unsafe key parsed: err=%v keyfunc=%v", err, called)
-		}
-		if !strings.Contains(err.Error(), "private parameters") && !strings.Contains(err.Error(), "modulus too large") {
-			t.Fatalf("unexpected rejection: %v", err)
-		}
+		require.False(t, called, "keyfunc called for an unsafe embedded key")
+		var validationErr *ValidationError
+		require.ErrorAs(t, err, &validationErr)
+		require.True(t, validationErr.Has(ValidationErrorMalformed), "unexpected rejection: %v", err)
+		require.ErrorContains(t, err, tc.wantText)
 	}
 }
 
@@ -161,12 +164,10 @@ func TestJOSE4UnsafeRSAHeadersCompactAndJSON(t *testing.T) {
 	huge := base64.RawURLEncoding.EncodeToString(large)
 	for _, field := range []string{"n", "p", "q", "d"} {
 		key := map[string]string{"kty": "RSA", "n": "Dw", "e": "AQAB"}
-		expected := "modulus too large"
 		if field != "n" {
 			key["d"] = "Aw"
 			key["p"] = "Aw"
 			key["q"] = "BQ"
-			expected = "private parameters"
 		}
 		key[field] = huge
 		header, err := json.Marshal(map[string]interface{}{"alg": "RS256", "jwk": key})
@@ -177,8 +178,10 @@ func TestJOSE4UnsafeRSAHeadersCompactAndJSON(t *testing.T) {
 		for format, raw := range map[string]string{"compact": protected + ".e30.eA", "flattened": `{"protected":"` + protected + `","payload":"e30","signature":"eA"}`, "general-unprotected": `{"payload":"e30","signatures":[{"header":` + string(header) + `,"signature":"eA"}]}`} {
 			t.Run(field+"/"+format, func(t *testing.T) {
 				_, err := jose.ParseSigned(raw, []jose.SignatureAlgorithm{jose.RS256})
-				if err == nil || !strings.Contains(err.Error(), expected) {
-					t.Fatalf("expected %s, got %v", expected, err)
+				if field == "n" {
+					require.ErrorIs(t, err, jose.ErrUnsupportedKeyType, "expected rejection of an oversized RSA modulus")
+				} else {
+					require.ErrorContains(t, err, "private parameters", "expected rejection of embedded RSA private parameter %q", field)
 				}
 			})
 		}
